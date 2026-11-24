@@ -132,9 +132,27 @@
       const h = hit(t);
       if (h) return h.id;
       // the tile says nothing: fall back to the campaign's own description
-      if (/\bsubscri\w*\b/i.test(cardText)) return 'subscribe';
+      const subs = /\bsubscri\w*\b/i.test(cardText);
       const w = REQ_TYPES.find(r => r.id === 'watch');
-      return w && w.test.test(cardText) ? 'watch' : 'other';
+      const watch = !!(w && w.test.test(cardText));
+      return subs && watch ? 'other' : subs ? 'subscribe' : watch ? 'watch' : 'other';
+    };
+
+    // Every drop has its own header such as "Subscribe to Redeem" / "Watch to Redeem".
+    // Pair each reward with the nearest such header above it, so the drops of one
+    // campaign are judged separately instead of all sharing the campaign's text.
+    const REDEEM = /^\S+(?:\s\S+)?\s+to\s+redeem$/i;
+    const norm = el => (el.textContent || '').replace(/\s+/g, ' ').trim();
+    const redeemLabels = [...card.querySelectorAll('*')].filter(el =>
+      !el.closest('#tdf-host') && REDEEM.test(norm(el)) && ![...el.children].some(c => REDEEM.test(norm(c))));
+    const labelReq = img => {
+      let lab = null;
+      for (const l of redeemLabels) {
+        if (l.compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING) lab = l; else break;
+      }
+      if (!lab) return null;
+      const h = hit(norm(lab));
+      return h ? h.id : 'other';
     };
     const isLabel = l => REWARD_TYPES.some(t => t.label.toLowerCase() === l.toLowerCase());
 
@@ -159,7 +177,7 @@
         name: name || lines[0],
         img: img.currentSrc || img.src,
         type: classify(REWARD_TYPES, text),
-        req: reqId(req),
+        req: labelReq(img) || reqId(req),
         reqText: conciseReq(lines, name),
         text
       });
@@ -350,7 +368,7 @@
     .rw .n { overflow: hidden; text-overflow: ellipsis; }
     .rw .r { color: #adadb8; font-size: 11px; }
     .tag { font-size: 11px; padding: 2px 7px; border-radius: 4px; background: #2a2a30; white-space: nowrap; }
-    .tag.badge { background: #3b2a12; } .tag.emote { background: #12313b; } .tag.item { background: #1f3b12; }
+    .tag.badge { background: #3b2a12; color: #eadfcb; box-shadow: inset 0 0 0 1px #54401f; } .tag.emote { background: #12313b; } .tag.item { background: #1f3b12; }
     .empty { color: #adadb8; padding: 14px 0; }
   `;
 
