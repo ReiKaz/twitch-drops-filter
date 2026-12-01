@@ -39,12 +39,13 @@
     reqs: Object.fromEntries(REQ_TYPES.map(t => [t.id, true])),
     hide: true,
     hideClosed: false,
+    twitchOnly: false,   // only Twitch-native rewards (badges / emotes), no in-game items
     order: 'bottom'   // 'bottom' = bottom->top (newest first), 'top' = top->bottom (ending soonest first)
   });
 
   let settings = defaults();
   let host = null, root = null;
-  let data = [];            // [{idx, game, rewards:[{name,img,type,req,text}]}]
+  let data = [];            // [{idx, game, rewards:[{name,img,type,category,req,reqAmount,reqText,text}]}]
   let scanning = false, cancel = false, paused = false, progressText = '', scanId = 0;
 
   const VERSION = (() => { try { return chrome.runtime.getManifest().version; } catch (e) { return ''; } })();
@@ -58,10 +59,16 @@
 
   async function loadSettings() {
     try {
-      const o = await chrome.storage.local.get(STORE_KEY);
-      if (o[STORE_KEY]) {
+      // Callback form works in both MV2 and MV3; the promise form only in newer builds.
+      const o = await new Promise(res => {
+        try {
+          const p = chrome.storage.local.get(STORE_KEY, v => res(v || {}));
+          if (p && typeof p.then === 'function') p.then(v => res(v || {}), () => res({}));
+        } catch (e) { res({}); }
+      });
+      if (o && o[STORE_KEY]) {
         const d = defaults(), s = o[STORE_KEY];
-        settings = { types: { ...d.types, ...s.types }, reqs: { ...d.reqs, ...s.reqs }, hide: s.hide ?? d.hide, hideClosed: s.hideClosed ?? d.hideClosed, order: s.order === 'top' ? 'top' : 'bottom' };
+        settings = { types: { ...d.types, ...s.types }, reqs: { ...d.reqs, ...s.reqs }, hide: s.hide ?? d.hide, hideClosed: s.hideClosed ?? d.hideClosed, twitchOnly: s.twitchOnly ?? d.twitchOnly, order: s.order === 'top' ? 'top' : 'bottom' };
       }
     } catch (e) { /* storage unavailable: keep defaults */ }
   }
@@ -119,6 +126,16 @@
     return typeLine || (joined.slice(0, 80).trim() + '\u2026');
   }
 
+  // Watch time for the panel line: "30 MIN", "2 HRS".
+  // Subscription counts are always 1, so they are left out.
+  function reqAmount(text, reqId) {
+    if (reqId !== 'watch') return null;
+    const m = String(text || '').match(/(\d+(?:[.,]\d+)?)\s*(minutes?|mins?|hours?|hrs?|h)\b/i);
+    if (!m) return null;
+    const n = Math.round(parseFloat(m[1].replace(',', '.')));
+    return /^h/i.test(m[2]) ? `${n} ${n === 1 ? 'HR' : 'HRS'}` : `${n} MIN`;
+  }
+
   function extractRewards(card, toggle) {
     const own = new Set(toggle.querySelectorAll('img'));
     const imgs = [...card.querySelectorAll('img')].filter(i => !own.has(i));
@@ -138,25 +155,72 @@
       return subs && watch ? 'other' : subs ? 'subscribe' : watch ? 'watch' : 'other';
     };
 
-    // Every drop has its own header such as "Subscribe to Redeem" / "Watch to Redeem".
-    // Pair each reward with the nearest such header above it, so the drops of one
-    // campaign are judged separately instead of all sharing the campaign's text.
+    /* "How to Earn the Drop" bullets are the only place that ties a *named* reward
+     * to its requirement, e.g.
+     *   "Watch for 30 minutes and claim the reward Two Point Pet Rock"
+     *   "Purchase 1 new/recurring or gift subscription and claim the reward Two Point Dino"
+     * Reward tiles themselves carry no requirement, so these win over everything. */
+    const plain = s => String(s || '')
+      .replace(/[\u2018\u2019\u201c\u201d"`]/g, '')
+      .replace(/\s+/g, ' ').trim().toLowerCase();
+    const CLAIM = /claim\s+(?:the\s+)?rewards?\b/i;
+    const earnLines = cardText.split('\n')
+      .map(l => l.trim())
+      .filter(l => CLAIM.test(l))
+      .map(line => {
+        const m = line.match(CLAIM);
+        return {
+          names: plain(line.slice((m.index || 0) + m[0].length)),
+          req: (hit(line) || {}).id || null,
+          phrase: line.split(/\s+and\s+claim\b/i)[0].replace(/^[^\w(]+/, '').trim()
+        };
+      })
+      .filter(e => e.req && e.names);
+    const earnFor = name => {
+      const n = plain(name);
+      return n.length >= 3 ? earnLines.find(e => e.names.includes(n)) || null : null;
+    };
+
+    // Every drop *may* have its own header such as "Subscribe to Redeem" / "Watch to Redeem".
+    // When these headers are grouped above the whole reward list they say nothing about an
+    // individual drop, so they are only trusted when each drop gets its own header.
     const REDEEM = /^\S+(?:\s\S+)?\s+to\s+redeem$/i;
     const norm = el => (el.textContent || '').replace(/\s+/g, ' ').trim();
     const redeemLabels = [...card.querySelectorAll('*')].filter(el =>
       !el.closest('#tdf-host') && REDEEM.test(norm(el)) && ![...el.children].some(c => REDEEM.test(norm(c))));
-    const labelReq = img => {
-      let lab = null;
-      for (const l of redeemLabels) {
-        if (l.compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING) lab = l; else break;
+    const labelSlot = img => {
+      let j = -1;
+      for (let k = 0; k < redeemLabels.length; k++) {
+        if (redeemLabels[k].compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING) j = k; else break;
       }
+      return j;
+    };
+    const slots = imgs.map(labelSlot);
+    const oneToOne = slots.every(j => j >= 0) && new Set(slots).size === slots.length;
+    const labelReq = i => {
+      let lab = null;
+      if (oneToOne) lab = redeemLabels[slots[i]];
+      else if (redeemLabels.length === imgs.length) lab = redeemLabels[i]; // grouped headers, listed in drop order
+      else if (redeemLabels.length === 1) lab = redeemLabels[0];           // whole campaign shares one header
       if (!lab) return null;
       const h = hit(norm(lab));
       return h ? h.id : 'other';
     };
     const isLabel = l => REWARD_TYPES.some(t => t.label.toLowerCase() === l.toLowerCase());
 
-    for (const img of imgs) {
+    // The tile prints its own category ("BADGE", "EMOTE", "IN-GAME ITEM"). That is what
+    // Twitch calls it, so the panel shows it instead of guessing from the reward name.
+    const plainLabel = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const categoryOf = ls => {
+      for (const l of ls) {
+        const t = REWARD_TYPES.find(x => plainLabel(x.label) === plainLabel(l));
+        if (t) return t.id;
+      }
+      return null;
+    };
+
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
       // climb until the parent would contain another reward image
       let tile = img;
       while (tile.parentElement && tile.parentElement !== card) {
@@ -169,31 +233,58 @@
       const name = (img.alt || lines[0] || '').trim();
       if (!name && !lines.length) continue;
       const text = [img.alt, ...lines].join(' ');
-      const req = lines.filter(l => l !== name && !isLabel(l)).join(' ');
-      const key = name + '|' + req;
+      const tileText = lines.filter(l => l !== name && !isLabel(l)).join(' ');
+      const key = name + '|' + tileText;
       if (seen.has(key)) continue;
       seen.add(key);
+      const earn = earnFor(name) || earnFor(lines[0]);
+      const req = (earn && earn.req) || labelReq(i) || reqId(tileText);
+      const reqText = (earn && earn.phrase) || conciseReq(lines, name);
       out.push({
         name: name || lines[0],
         img: img.currentSrc || img.src,
         type: classify(REWARD_TYPES, text),
-        req: labelReq(img) || reqId(req),
-        reqText: conciseReq(lines, name),
+        category: categoryOf(lines),
+        req,
+        reqAmount: reqAmount(reqText, req),
+        reqText,
         text
       });
     }
     return out;
   }
 
-  async function waitForRewards(card, toggle, before) {
-    const own = new Set(toggle.querySelectorAll('img'));
-    const count = () => [...card.querySelectorAll('img')].filter(i => !own.has(i)).length;
+  /* Fresh handle on campaign #i. Twitch re-renders its DOM while expanding, so a
+   * card captured before the click can be a dead node afterwards. */
+  function cardAt(i) {
+    const toggles = getToggles();
+    const toggle = toggles[i];
+    if (!toggle) return null;
+    return { toggle, card: cardOf(toggle, toggles) };
+  }
+
+  // Waits until the expanded card stops growing instead of sleeping a fixed amount.
+  async function waitForRewards(i, before, cap = 2500) {
     const t0 = Date.now();
-    while (Date.now() - t0 < 3000) {
-      if (count() > before) break;
-      await sleep(100);
+    let lastSig = null, steady = 0;
+    while (Date.now() - t0 < cap) {
+      await sleep(70);
+      const s = cardAt(i);
+      if (!s) return null;
+      if (!isOpen(s.toggle)) continue;                 // still collapsing / expanding
+      const imgs = s.card.querySelectorAll('img').length;
+      const chars = (s.card.innerText || '').length;
+      const sig = imgs + '|' + chars;
+      // ready once something new showed up and the card has stopped changing
+      const grew = imgs > before.imgs || chars > before.chars;
+      if (sig === lastSig && grew) {
+        if (++steady >= 3) return s;                   // ~210ms without changes = done
+      } else {
+        steady = 0;
+      }
+      lastSig = sig;
     }
-    await sleep(300); // let lazy content settle
+    return cardAt(i);
   }
 
   async function scanAll() {
@@ -202,59 +293,77 @@
     const myId = ++scanId;   // lets an abandoned scan notice it is out of date
     updatePauseBtn();
     data = [];
+    clearHiding();           // hidden cards never load their lazy images, so stay visible while scanning
     render();
 
     const initial = getToggles();
     const total = initial.length;
-    if (!total) { setStatus('No campaigns found. Shift+click the Pause button, then send me the console output (F12).'); scanning = false; updatePauseBtn(); render(); return; }
+    if (!total) { setStatus('No campaigns found. Wait for the page to finish loading, then press "Scan all campaigns" again.'); scanning = false; updatePauseBtn(); render(); return; }
 
     const order = [...Array(total).keys()];
     if (settings.order === 'bottom') order.reverse();
+
+    let done = 0, lastRender = 0;
     for (const i of order) {
       if (cancel || myId !== scanId) break;
       while (paused && !cancel && myId === scanId) await sleep(150);   // Pause / Resume
       if (cancel || myId !== scanId) break;
-      const toggles = getToggles();
-      const toggle = toggles[i];
-      if (!toggle) break;
-      const card = cardOf(toggle, toggles);
-      const game = gameName(toggle);
-      progressText = `${order.indexOf(i) + 1}/${total}: ${game}`;
+
+      const start = cardAt(i);
+      if (!start) break;
+      const game = gameName(start.toggle);
+      progressText = `${done + 1}/${total}: ${game}`;
       setStatus(`Scanning ${progressText}`);
 
-      const wasOpen = isOpen(toggle);
-      const own = new Set(toggle.querySelectorAll('img'));
-      const before = [...card.querySelectorAll('img')].filter(x => !own.has(x)).length;
+      const before = {
+        imgs: start.card.querySelectorAll('img').length,
+        chars: (start.card.innerText || '').length
+      };
+      const wasOpen = isOpen(start.toggle);
+      if (!wasOpen) start.toggle.click();
 
-      if (!wasOpen) { toggle.click(); await waitForRewards(card, toggle, before); }
-      else { await sleep(150); }
-
+      let snap = wasOpen ? cardAt(i) : await waitForRewards(i, before);
       if (myId !== scanId) return;
-      data.push({ idx: i, game, rewards: extractRewards(card, toggle) });
+      let rewards = snap ? extractRewards(snap.card, snap.toggle) : [];
+
+      if (!rewards.length) {            // some campaigns paint late: one slower look
+        await sleep(500);
+        if (myId !== scanId) return;
+        const again = cardAt(i);
+        if (again) rewards = extractRewards(again.card, again.toggle);
+      }
+
+      data.push({ idx: i, game, rewards });
 
       if (!wasOpen) {
-        const again = getToggles()[i];
-        if (again && isOpen(again)) again.click();
-        await sleep(150);
+        const end = cardAt(i);
+        if (end && isOpen(end.toggle)) end.toggle.click();
       }
-      if (myId !== scanId) return;
-      render();
-      applyHiding();
+
+      done++;
+      if (Date.now() - lastRender > 250) { lastRender = Date.now(); render(); }
     }
+
     if (myId !== scanId) return;   // page was left / scan reset meanwhile
     setStatus(cancel ? 'Scan cancelled.' : `Done. ${data.length} campaigns scanned.`);
     scanning = false; paused = false;
     updatePauseBtn();
     render();
     applyHiding();
+    applyClosed();
   }
 
   /* ----------------------------- filtering ------------------------------ */
 
-  const rewardMatches = r => settings.types[r.type] && settings.reqs[r.req];
+  // "Twitch items" = badges and emotes. In-game rewards keep the IN-GAME ITEM
+  // category Twitch prints on the tile, even when the name sounds like a badge or emote.
+  const isTwitchItem = r => (r.category || r.type) !== 'item';
+  const rewardMatches = r => settings.types[r.type] && settings.reqs[r.req] &&
+    (!settings.twitchOnly || isTwitchItem(r));
   const campaignMatches = c => c.rewards.some(rewardMatches);
 
   function applyHiding() {
+    if (scanning) return;   // never hide a card mid-scan: hidden cards stop loading their images
     const toggles = getToggles();
     toggles.forEach((t, i) => {
       const card = cardOf(t, toggles);
@@ -296,20 +405,60 @@
   }
 
   function applyClosed() {
+    if (scanning) return;   // same reason: hidden sections never load their lazy images
     if (!settings.hideClosed) { restoreClosed(); return; }
     const nodes = new Set(closedNodes());
     closedHidden.forEach(n => { if (!nodes.has(n)) { n.style.display = ''; closedHidden.delete(n); } });
     nodes.forEach(n => { if (!n.closest('#tdf-host') && n.id !== 'tdf-host') { n.style.display = 'none'; closedHidden.add(n); } });
   }
 
-  function openCampaign(idx) {
+  // Nearest scrollable ancestor, if the page scrolls a container instead of the window.
+  function scrollParent(el) {
+    for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (/(auto|scroll)/.test(s.overflowY) && p.scrollHeight > p.clientHeight + 4) return p;
+    }
+    return null;
+  }
+
+  // Height of Twitch's sticky top bar plus a little air, so a scrolled-to campaign
+  // parks just below it instead of under it.
+  function topOffset() {
+    const nav = document.querySelector('nav');
+    const h = nav ? nav.getBoundingClientRect().height : 0;
+    return (h > 0 ? h : 50) + 14;
+  }
+
+  function scrollToCampaign(t) {
+    const offset = topOffset();
+    const box = scrollParent(t);
+    if (box) {
+      const top = t.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - offset;
+      box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    } else {
+      const top = t.getBoundingClientRect().top + window.scrollY - offset;
+      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    }
+  }
+
+  async function openCampaign(idx) {
     const toggles = getToggles();
     const t = toggles[idx];
     if (!t) return;
-    const card = cardOf(t, toggles);
-    card.style.display = '';
+    cardOf(t, toggles).style.display = '';
     if (!isOpen(t)) t.click();
-    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+    // Opening one campaign collapses another, so everything above this one moves.
+    // Measure only once that has stopped, otherwise the scroll lands too low.
+    let last = null, steady = 0;
+    for (let k = 0; k < 14; k++) {
+      await sleep(60);
+      const el = getToggles()[idx] || t;
+      const top = Math.round(el.getBoundingClientRect().top);
+      if (top === last) { if (++steady >= 3) break; } else steady = 0;
+      last = top;
+    }
+    scrollToCampaign(getToggles()[idx] || t);
   }
 
   function debugDump() {
@@ -337,7 +486,7 @@
     .fab:hover { background: #772ce8; }
     .fab:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid #bf94ff; outline-offset: 2px; }
     .panel { position: fixed; right: 20px; bottom: 70px; z-index: 2147483000; width: 444px; max-width: calc(100vw - 40px);
-      max-height: 77vh; display: none; flex-direction: column; background: #18181b; color: #efeff1;
+      height: 77vh; max-height: 77vh; display: none; flex-direction: column; overflow: hidden; background: #18181b; color: #efeff1;
       border: 1px solid #3a3a3d; border-radius: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.6); font-size: 13px; }
     .panel.open { display: flex; }
     header { padding: 12px 14px 8px; border-bottom: 1px solid #2a2a2d; }
@@ -350,16 +499,23 @@
       border: 1px solid #3a3a3d; background: #1f1f23; cursor: pointer; user-select: none; }
     .chip input { accent-color: #9147ff; margin: 0; }
     #order { display: flex; gap: 6px; flex-wrap: nowrap; }
-    .chip.plain, .chip.plain.on { border: 0; background: none; padding: 4px 6px 4px 0; }
+    .chip.plain, .chip.plain.on { border: 0; background: none; padding: 4px 0; }
+    #hideChip, #hideClosedChip { padding-right: 9px; }   /* breathing room inside the nowrap row */
     .chip.on { border-color: #9147ff; background: #2a1f45; }
-    .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
-    button.btn { padding: 6px 12px; border-radius: 4px; border: 1px solid #3a3a3d; background: #26262c; color: #efeff1;
+    .chip.locked { opacity: .45; cursor: not-allowed; }
+    .chip.locked input { cursor: not-allowed; }
+    .row { display: flex; gap: 5px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+    button.btn { padding: 6px 9px; border-radius: 4px; border: 1px solid #3a3a3d; background: #26262c; color: #efeff1;
       cursor: pointer; font-size: 12px; font-weight: 600; }
     button.btn:hover { background: #33333a; }
     button.primary { background: #9147ff; border-color: #9147ff; }
     button.primary:hover { background: #772ce8; }
     .status { color: #adadb8; font-size: 12px; padding: 6px 14px; min-height: 26px; }
-    .list { overflow-y: auto; padding: 0 14px 12px; }
+    .list { overflow-y: auto; padding: 0 14px 12px; flex: 1 1 auto; min-height: 0; }
+    .list::-webkit-scrollbar { width: 10px; }
+    .list::-webkit-scrollbar-track { background: transparent; }
+    .list::-webkit-scrollbar-thumb { background: #3a3a3d; border-radius: 5px; }
+    .list::-webkit-scrollbar-thumb:hover { background: #4a4a4f; }
     .camp { margin-top: 10px; }
     .camp h2 { margin: 0 0 4px; font-size: 13px; font-weight: 700; cursor: pointer; }
     .camp h2:hover { color: #bf94ff; }
@@ -395,6 +551,7 @@
             <button class="btn primary" id="scan">Scan all campaigns</button>
             <button class="btn" id="stop">Stop</button>
             <button class="btn" id="pause" title="Pause / resume the scan">Pause</button>
+            <label class="chip plain" id="twitchOnlyChip" title="Show only Twitch badges and emotes, hide in-game items"><input type="checkbox" id="twitchOnly"><span>Twitch items only</span></label>
           </div>
         </header>
         <div class="status" id="status" role="status"></div>
@@ -403,9 +560,26 @@
     document.documentElement.appendChild(host);
 
     const $ = id => root.getElementById(id);
+
+    // Measured lazily on first open: while the panel is display:none its width is 0.
+    let pauseSized = false;
+    const sizePauseBtn = () => {
+      if (pauseSized) return;
+      const pb = $('pause');
+      const current = pb.textContent;
+      pb.textContent = 'Resume';                        // the longer of the two labels
+      pb.style.minWidth = Math.ceil(pb.getBoundingClientRect().width) + 'px';
+      pb.textContent = current;
+      pb.style.textAlign = 'center';
+      pauseSized = true;
+    };
+
     $('fab').onclick = () => {
-      const p = $('panel'); p.classList.toggle('open');
-      $('fab').setAttribute('aria-expanded', p.classList.contains('open'));
+      const p = $('panel');
+      const opening = !p.classList.contains('open');
+      p.classList.toggle('open', opening);
+      $('fab').setAttribute('aria-expanded', String(opening));
+      if (opening) sizePauseBtn();
     };
     $('scan').onclick = scanAll;
     $('stop').onclick = () => { cancel = true; };
@@ -418,8 +592,14 @@
     };
     updatePauseBtn();
     $('hide').onchange = e => { settings.hide = e.target.checked; e.target.parentElement.classList.toggle('on', e.target.checked); saveSettings(); settings.hide ? applyHiding() : clearHiding(); };
-
     buildChips();
+    $('twitchOnly').checked = settings.twitchOnly;
+    $('twitchOnly').parentElement.classList.toggle('on', settings.twitchOnly);
+    $('twitchOnly').onchange = e => {
+      settings.twitchOnly = e.target.checked;
+      e.target.parentElement.classList.toggle('on', e.target.checked);
+      saveSettings(); render(); applyHiding();
+    };
     $('hide').checked = settings.hide;
     $('hide').parentElement.classList.toggle('on', settings.hide);
     $('hideClosed').checked = settings.hideClosed;
@@ -472,10 +652,26 @@
   }
 
   function updatePauseBtn() {
-    const b = root && root.getElementById('pause');
-    if (!b) return;
-    b.textContent = paused ? 'Resume' : 'Pause';
-    b.style.opacity = scanning ? '' : '.5';
+    if (!root) return;
+    const b = root.getElementById('pause');
+    if (b) {
+      b.textContent = paused ? 'Resume' : 'Pause';
+      b.style.opacity = scanning ? '' : '.5';
+    }
+    // Anything that changes what is shown or hidden is locked while a scan runs:
+    // toggling it mid-scan used to hide cards, and hidden cards stop loading images.
+    ['twitchOnly', 'hide', 'hideClosed'].forEach(id => {
+      const el = root.getElementById(id);
+      if (!el) return;
+      el.disabled = scanning;
+      el.parentElement.classList.toggle('locked', scanning);
+    });
+    const tw = root.getElementById('twitchOnly');
+    if (tw) {
+      tw.parentElement.title = scanning
+        ? 'Locked while scanning — Stop the scan to change this'
+        : 'Show only Twitch badges and emotes, hide in-game items';
+    }
   }
 
   function setStatus(msg) { const s = root && root.getElementById('status'); if (s) s.textContent = msg; }
@@ -488,13 +684,17 @@
     if (!shown.length) { list.innerHTML = '<div class="empty">No campaign matches the current filters.</div>'; return; }
 
     list.innerHTML = shown.map(c => {
-      const rows = c.rewards.filter(rewardMatches).map(r => `
+      const rows = c.rewards.filter(rewardMatches).map(r => {
+        const typeLabel = labelOf(REWARD_TYPES, r.category || r.type).toUpperCase();
+        const sub = r.reqAmount ? `${typeLabel} (${r.reqAmount})` : typeLabel;
+        return `
         <div class="rw">
           <img src="${esc(r.img)}" alt="" loading="lazy">
-          <div><div class="n">${esc(r.name)}</div><div class="r">${esc(r.reqText || '')}</div></div>
+          <div><div class="n">${esc(r.name)}</div><div class="r" title="${esc(r.reqText || '')}">${esc(sub)}</div></div>
           <div><span class="tag ${esc(r.type)}">${esc(labelOf(REWARD_TYPES, r.type))}</span>
                <span class="tag">${esc(labelOf(REQ_TYPES, r.req))}</span></div>
-        </div>`).join('');
+        </div>`;
+      }).join('');
       return `<div class="camp"><h2 data-idx="${c.idx}" title="Open on page">${esc(c.game)} (${c.rewards.filter(rewardMatches).length})</h2>${rows}</div>`;
     }).join('');
 
